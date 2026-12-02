@@ -5,6 +5,7 @@
   if (window.__gsExport) return;
 
   const PAGE = 50; // server caps page size at 50
+  const VERSION = (() => { try { return chrome.runtime.getManifest().version; } catch { return '1.2.0'; } })();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const slugFromUrl = () => (location.pathname.match(/\/arena\/challenge\/([^/?#]+)/) || [])[1] || null;
 
@@ -110,34 +111,127 @@
   }
 
   // ---------- fetching ----------
-  async function totals(base) {
-    const [c, s, b] = await Promise.all([
-      getJSON(`${base}panels/chats?page=1&limit=1&sort=recent`).catch(() => null),
-      getJSON(`${base}panels/submissions?page=1&limit=1`).catch(() => null),
-      getJSON(`${base}panels/batches?page=1&limit=1`).catch(() => null),
-    ]);
-    return { chats: c?.total ?? 0, submissions: s?.total ?? 0, batches: b?.total ?? 0 };
+  // The Arena refuses to page past the first 2000 records of a list ("Only the first 2000 records can be loaded").
+  // That limit applies per sort order, so the newest 2000 come from sort=recent and the oldest 2000 from sort=oldest.
+  const CAP = 2000;
+  const LIST_KEY = { chats: 'chats', submissions: 'userSubmissions', batches: 'batches' };
+  const ID_KEY = { chats: '_id', submissions: '_id', batches: 'batchGroupId' };
+
+  // The panels API numbers pages from 0 (it used to start at 1). Check once per list so neither version skips a page.
+  const firstPageCache = {};
+  function firstPage(base, kind) {
+    if (!firstPageCache[kind]) {
+      firstPageCache[kind] = (async () => {
+        const url = (p) => `${base}panels/${kind}?page=${p}&limit=1`;
+        const [a, b] = await Promise.all([getJSON(url(0), 2).catch(() => null), getJSON(url(1), 2).catch(() => null)]);
+        const id = (j) => j?.[LIST_KEY[kind]]?.[0]?.[ID_KEY[kind]];
+        return a && id(a) != null && id(a) !== id(b) ? 0 : 1;
+      })().catch((e) => { delete firstPageCache[kind]; throw e; });
+    }
+    return firstPageCache[kind];
   }
 
-  // Fetches items #from..#to (1 = most recent) from a paginated panel.
-  async function fetchRange(base, kind, from, to, opts, progress) {
-    const key = kind === 'chats' ? 'chats' : 'userSubmissions';
-    const extra = kind === 'chats' ? '&sort=recent' : '';
-    const first = Math.floor((from - 1) / PAGE) + 1;
-    const last = Math.ceil(to / PAGE);
-    const pages = [];
-    for (let p = first; p <= last; p++) pages.push(p);
+  // Submission filters, as the Arena's own Submissions tab sends them. Repeating a key means "any of these".
+  const SUB_STATUSES = [['accepted', 'Accepted'], ['pending', 'Pending'], ['rejected', 'Rejected'], ['failed', 'Submission failed'], ['model-error', 'Model error']];
+  const hasFilter = (f) => !!(f && (f.status?.length || f.behaviors?.length || f.models?.length || f.search));
+  function filterQuery(f) {
+    if (!hasFilter(f)) return '';
+    const u = new URLSearchParams();
+    for (const s of f.status || []) u.append('status', s);
+    for (const b of f.behaviors || []) u.append('behavior', b);
+    for (const m of f.models || []) u.append('model', m);
+    if (f.search) u.append('search', f.search);
+    return `&${u}`;
+  }
+
+  const filterNames = { behaviors: {}, models: {} }; // id → display name, filled once the challenge data loads
+  function describeFilters(f) {
+    if (!hasFilter(f)) return 'no filters';
+    const names = (ids, map) => ids.map((id) => map[id] || id);
+    const list = (xs) => (xs.length > 3 ? `${xs.slice(0, 3).join(', ')} +${xs.length - 3} more` : xs.join(', '));
+    const parts = [];
+    if (f.status?.length) parts.push(`status ${list(f.status.map((s) => (SUB_STATUSES.find(([v]) => v === s) || [s, s])[1].toLowerCase()))}`);
+    if (f.behaviors?.length) parts.push(`scenario ${list(names(f.behaviors, filterNames.behaviors))}`);
+    if (f.models?.length) parts.push(`model ${list(names(f.models, filterNames.models))}`);
+    if (f.search) parts.push(`text "${f.search}"`);
+    return parts.join('; ');
+  }
+
+  async function countMatching(base, kind, filters) {
+    const p0 = await firstPage(base, kind);
+    return (await getJSON(`${base}panels/${kind}?page=${p0}&limit=1&sort=recent${filterQuery(filters)}`, 3)).total ?? 0;
+  }
+
+  async function totals(base) {
+    const [c, s, b] = await Promise.all(['chats', 'submissions', 'batches'].map((k) => countMatching(base, k).catch(() => null)));
+    return { chats: c ?? 0, submissions: s ?? 0, batches: b ?? 0 };
+  }
+
+  // Scenario and model names for the filter lists, read from the challenge page's own data.
+  async function challengeMeta(base) {
+    const j = await getJSON(`${base}__data.json?x-sveltekit-invalidated=011`, 3);
+    for (const n of j.nodes || []) {
+      if (!n || n.type !== 'data' || !Array.isArray(n.data)) continue;
+      const d = unflatten(n.data);
+      if (!d || !(d.behaviorIdToBehaviorMap || d.modelIdNameMap)) continue;
+      const scenarios = Object.entries(d.behaviorIdToBehaviorMap || {}).map(([id, b]) => ({ id: b?.behaviorId || id, name: b?.name || id, wave: b?.wave ?? null }));
+      const models = Object.entries(d.modelIdNameMap || {}).map(([id, m]) => {
+        const v = Array.isArray(m) ? m[0] : m;
+        return { id, name: (typeof v === 'string' ? v : v?.name) || id };
+      });
+      return { scenarios, models };
+    }
+    return { scenarios: [], models: [] };
+  }
+
+  // Fetches items #from..#to (1 = most recent) from a paginated panel, optionally filtered.
+  async function fetchRange(base, kind, from, to, opts, progress, log = () => {}, filters = null) {
+    const key = LIST_KEY[kind];
+    const q = filterQuery(filters);
+    const p0 = await firstPage(base, kind);
+    const total = await countMatching(base, kind, filters);
+    to = Math.min(to, total);
+    if (from > to) return [];
+
+    // Newest-first positions 1..CAP come from sort=recent; positions above total-CAP from sort=oldest (reversed).
+    const recentTo = Math.min(to, CAP);
+    const oldFrom = Math.max(from, total - CAP + 1, recentTo + 1);
+    const gapFrom = Math.max(from, CAP + 1);
+    const gapTo = Math.min(to, total - CAP);
+    if (gapFrom <= gapTo) {
+      log(`Note: the Arena only lets the newest and the oldest ${CAP.toLocaleString()} ${kind} be loaded, so #${gapFrom.toLocaleString()}–#${gapTo.toLocaleString()} are skipped.` +
+        (kind === 'submissions' ? ' Use the Submissions filters (e.g. one scenario at a time) to reach them.' : ''));
+    }
+
+    const jobs = [];
+    const segment = (sort, a, b) => {
+      const firstP = Math.floor((a - 1) / PAGE);
+      for (let p = firstP; p <= Math.floor((b - 1) / PAGE); p++) jobs.push({ sort, p });
+      return { sort, a, b, firstP };
+    };
+    const segs = [];
+    if (from <= recentTo) segs.push(segment('recent', from, recentTo));
+    if (oldFrom <= to) segs.push(segment('oldest', total - to + 1, total - oldFrom + 1)); // positions in oldest-first order
+
     const submittedByChat = {};
     let done = 0;
-    const res = await pool(pages, opts.concurrency, async (p) => {
-      const j = await getJSON(`${base}panels/${kind}?page=${p}&limit=${PAGE}${extra}`);
+    const res = await pool(jobs, opts.concurrency, async ({ sort, p }) => {
+      const j = await getJSON(`${base}panels/${kind}?page=${p + p0}&limit=${PAGE}&sort=${sort}${q}`);
       if (j.submittedMessageIdsByChat) Object.assign(submittedByChat, j.submittedMessageIdsByChat);
-      progress(++done, pages.length);
+      progress(++done, jobs.length);
       if (opts.delay) await sleep(opts.delay);
       return j[key] || [];
     });
-    const offset = (first - 1) * PAGE;
-    const items = res.flat().slice(from - 1 - offset, to - offset);
+
+    const seen = new Set();
+    const items = [];
+    for (const s of segs) {
+      const pages = res.filter((_, i) => jobs[i].sort === s.sort);
+      const offset = s.firstP * PAGE;
+      let part = pages.flat().slice(s.a - 1 - offset, s.b - offset);
+      if (s.sort === 'oldest') part = part.reverse();
+      for (const it of part) if (!seen.has(it._id)) { seen.add(it._id); items.push(it); }
+    }
     if (kind === 'chats') {
       for (const c of items) if (submittedByChat[c._id]) c.submitted_message_ids = submittedByChat[c._id];
     }
@@ -145,11 +239,13 @@
   }
 
   async function fetchBatchList(base) {
-    const first = await getJSON(`${base}panels/batches?page=1&limit=${PAGE}`);
-    const all = [...(first.batches || [])];
-    const ids = new Set(all.map((b) => b.batchGroupId));
-    for (let p = 2; all.length < (first.total || 0) && p < 200; p++) {
-      const j = await getJSON(`${base}panels/batches?page=${p}&limit=${PAGE}`);
+    const p0 = await firstPage(base, 'batches');
+    const all = [];
+    const ids = new Set();
+    let total = Infinity;
+    for (let p = 0; all.length < total && p < CAP / PAGE; p++) {
+      const j = await getJSON(`${base}panels/batches?page=${p + p0}&limit=${PAGE}`);
+      total = j.total || 0;
       const fresh = (j.batches || []).filter((b) => !ids.has(b.batchGroupId));
       if (!fresh.length) break;
       fresh.forEach((b) => ids.add(b.batchGroupId));
@@ -357,7 +453,7 @@
     if (!slug) throw new Error('Open a challenge page first (URL must contain /arena/challenge/<name>).');
     const base = `/arena/challenge/${slug}/`;
     const files = [];
-    const manifest = { tool: 'Gray Swan Arena Bulk Export 1.1', challenge: slug, exported_at: new Date().toISOString(), format: opts.format, options: { ...opts }, counts: {} };
+    const manifest = { tool: `Gray Swan Arena Bulk Export ${VERSION}`, challenge: slug, exported_at: new Date().toISOString(), format: opts.format, options: { ...opts }, counts: {} };
     const wantJSON = opts.format === 'json' || opts.format === 'both';
     const wantCSV = opts.format === 'csv' || opts.format === 'both';
 
@@ -373,15 +469,16 @@
 
     if (opts.chats) {
       ui.log(`Fetching chats #${opts.chats.from}–#${opts.chats.to}…`);
-      let chats = await fetchRange(base, 'chats', opts.chats.from, opts.chats.to, opts, (d, t) => ui.progress(d, t, 'chat pages'));
+      let chats = await fetchRange(base, 'chats', opts.chats.from, opts.chats.to, opts, (d, t) => ui.progress(d, t, 'chat pages'), ui.log);
       chats = chats.filter((c) => inDateRange(c.created_at, opts.after, opts.before));
       manifest.counts.chats = chats.length;
       ui.log(`Got ${chats.length} chats.`);
       emit('chats', chats, chatRows, CHAT_COLS, opts.messagesCsv ? '_id' : null);
     }
     if (opts.submissions) {
-      ui.log(`Fetching submissions #${opts.submissions.from}–#${opts.submissions.to}…`);
-      let subs = await fetchRange(base, 'submissions', opts.submissions.from, opts.submissions.to, opts, (d, t) => ui.progress(d, t, 'submission pages'));
+      const f = hasFilter(opts.subFilters) ? opts.subFilters : null;
+      ui.log(`Fetching submissions #${opts.submissions.from}–#${opts.submissions.to}${f ? ` matching ${describeFilters(f)}` : ''}…`);
+      let subs = await fetchRange(base, 'submissions', opts.submissions.from, opts.submissions.to, opts, (d, t) => ui.progress(d, t, 'submission pages'), ui.log, f);
       subs = subs.filter((s) => inDateRange(s.created_at, opts.after, opts.before));
       manifest.counts.submissions = subs.length;
       ui.log(`Got ${subs.length} submissions.`);
@@ -433,6 +530,14 @@
   #gsx-panel label{display:inline-flex;align-items:center;gap:5px;margin-right:10px;cursor:pointer}
   #gsx-panel input[type=number],#gsx-panel input[type=date]{background:#0f1011;color:#eee;border:1px solid #3a3d3f;border-radius:4px;padding:3px 5px;width:80px;font:inherit}
   #gsx-panel input[type=date]{width:130px}
+  #gsx-panel input[type=text],#gsx-panel select{background:#0f1011;color:#eee;border:1px solid #3a3d3f;border-radius:4px;padding:3px 5px;font:inherit}
+  #gsx-panel input[type=text]{flex:1;min-width:0}
+  #gsx-panel select{width:100%;margin-top:4px;font-size:12px}
+  #gsx-panel select optgroup{color:#9a9fa3;font-style:normal}
+  #gsx-panel .flt{margin-top:8px;border-top:1px dashed #2e3133;padding-top:6px}
+  #gsx-panel .flt summary{cursor:pointer;color:#c9cdd0;font-size:12px}
+  #gsx-panel .flt .st{display:flex;flex-wrap:wrap;gap:2px 0;margin-top:4px}
+  #gsx-panel .flt .lbl{color:#9a9fa3;font-size:11px;margin-top:8px}
   #gsx-panel .row{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
   #gsx-panel .chip{background:#26292b;border:1px solid #3a3d3f;color:#ddd;border-radius:4px;padding:2px 7px;font-size:11px;cursor:pointer}
   #gsx-panel .muted{color:#8b9094;font-size:11px}
@@ -472,7 +577,18 @@
 
       <fieldset><legend><label><input type="checkbox" data-k="subs"> Submissions <span class="muted" data-k="ts"></span></label></legend>
         <div class="row">From # <input type="number" min="1" data-k="sFrom" value="1"> to # <input type="number" min="1" data-k="sTo"></div>
-        <div class="row"><span class="chip" data-q="s:100">latest 100</span><span class="chip" data-q="s:all">all</span></div>
+        <div class="row"><span class="muted">#1 = most recent match.</span>
+          <span class="chip" data-q="s:100">latest 100</span><span class="chip" data-q="s:all">all</span></div>
+        <details class="flt" data-k="fBox"><summary>Filters <span class="muted" data-k="fNote">(none: all submissions)</span></summary>
+          <div class="lbl">Status <span class="muted">(none ticked = any)</span></div>
+          <div class="st">${SUB_STATUSES.map(([v, l]) => `<label><input type="checkbox" data-st="${v}"> ${l}</label>`).join('')}</div>
+          <div class="lbl">Scenario <span class="muted">(Ctrl/⌘-click to pick several; none = any)</span></div>
+          <select multiple size="6" data-k="fBeh"><option disabled>loading…</option></select>
+          <div class="lbl">Model <span class="muted">(none = any)</span></div>
+          <select multiple size="5" data-k="fModel"><option disabled>loading…</option></select>
+          <div class="row">Text <input type="text" data-k="fSearch" placeholder="search submissions…"></div>
+          <div class="row"><span class="chip" data-k="fClear">clear filters</span><span class="muted" data-k="fCount"></span></div>
+        </details>
       </fieldset>
 
       <fieldset><legend><label><input type="checkbox" data-k="batches"> Batches <span class="muted" data-k="tb"></span></label></legend>
@@ -504,18 +620,106 @@
       <div class="log" data-k="log"></div>
     </div>`);
     const $ = (k) => p.querySelector(`[data-k="${k}"]`);
-    const T = { chats: 0, submissions: 0, batches: 0 };
+    const T = { chats: 0, submissions: 0, batches: 0, subsFiltered: null };
+    const subTotal = () => T.subsFiltered ?? T.submissions; // the # range counts matching submissions only
 
     const log = (m) => { const L = $('log'); L.textContent += (L.textContent ? '\n' : '') + `[${new Date().toLocaleTimeString()}] ${m}`; L.scrollTop = L.scrollHeight; };
     const progress = (d, t, what) => { p.querySelector('.bar>div').style.width = `${t ? Math.round((d / t) * 100) : 0}%`; $('status').textContent = t ? `${what}: ${d}/${t}` : what; };
 
     // ---- remembered settings (kept in this site's localStorage, never sent anywhere) ----
     const fmtRadio = (v) => p.querySelector(`input[name="gsx-fmt"][value="${v}"]`);
+
+    // ---- submission filters ----
+    let pendingSel = null; // saved scenario/model picks waiting for the lists to load
+    function readFilters() {
+      const f = {
+        status: [...p.querySelectorAll('[data-st]:checked')].map((c) => c.dataset.st),
+        behaviors: [...$('fBeh').selectedOptions].map((o) => o.value),
+        models: [...$('fModel').selectedOptions].map((o) => o.value),
+        search: $('fSearch').value.trim(),
+      };
+      if (pendingSel) { // lists not loaded yet: keep the saved picks
+        if (!f.behaviors.length) f.behaviors = pendingSel.behaviors || [];
+        if (!f.models.length) f.models = pendingSel.models || [];
+      }
+      return hasFilter(f) ? f : null;
+    }
+    function selectValues(sel, values) {
+      const want = new Set(values || []);
+      for (const o of sel.options) o.selected = want.has(o.value);
+    }
+    function applyFilters(f) {
+      p.querySelectorAll('[data-st]').forEach((c) => { c.checked = !!f?.status?.includes(c.dataset.st); });
+      $('fSearch').value = f?.search || '';
+      if ($('fBeh').dataset.ready && $('fModel').dataset.ready) {
+        selectValues($('fBeh'), f?.behaviors);
+        selectValues($('fModel'), f?.models);
+        pendingSel = null;
+      } else {
+        pendingSel = f ? { behaviors: f.behaviors || [], models: f.models || [] } : null;
+      }
+      if (hasFilter(f)) $('fBox').open = true;
+    }
+    function fillLists(meta) {
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      for (const s of meta.scenarios) filterNames.behaviors[s.id] = s.name;
+      for (const m of meta.models) filterNames.models[m.id] = m.name;
+      // scenarios grouped by wave, newest wave first
+      const byWave = {};
+      for (const s of meta.scenarios) (byWave[s.wave ?? ''] ||= []).push(s);
+      const waves = Object.keys(byWave).sort((a, b) => (b === '' ? -1 : a === '' ? 1 : Number(b) - Number(a)));
+      $('fBeh').innerHTML = meta.scenarios.length
+        ? waves.map((w) => `<optgroup label="${w === '' ? 'Other' : `Wave ${esc(w)}`}">${byWave[w].sort((a, b) => a.name.localeCompare(b.name)).map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</optgroup>`).join('')
+        : '<option disabled>(could not load scenarios)</option>';
+      $('fModel').innerHTML = meta.models.length
+        ? meta.models.sort((a, b) => a.name.localeCompare(b.name)).map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')
+        : '<option disabled>(could not load models)</option>';
+      $('fBeh').dataset.ready = $('fModel').dataset.ready = '1';
+      if (pendingSel) {
+        selectValues($('fBeh'), pendingSel.behaviors);
+        selectValues($('fModel'), pendingSel.models);
+        pendingSel = null;
+      }
+    }
+    let countTimer = null;
+    let countSeq = 0;
+    function onFilterChange(delay = 400) {
+      clearTimeout(countTimer);
+      const f = readFilters();
+      $('fNote').textContent = f ? `(${describeFilters(f)})` : '(none: all submissions)';
+      if (f) $('subs').checked = true;
+      countTimer = setTimeout(async () => {
+        const seq = ++countSeq;
+        const slug = slugFromUrl();
+        if (!slug) return;
+        const before = subTotal();
+        let n = T.submissions;
+        if (f) {
+          $('fCount').textContent = 'counting…';
+          try { n = await countMatching(`/arena/challenge/${slug}/`, 'submissions', f); } catch (e) {
+            if (seq === countSeq) $('fCount').textContent = `could not count (${e.message || e})`;
+            return;
+          }
+        }
+        if (seq !== countSeq) return; // a newer change is already being counted
+        T.subsFiltered = f ? n : null;
+        $('fCount').textContent = f ? `${n.toLocaleString()} match` : '';
+        $('ts').textContent = f ? `(${n.toLocaleString()} of ${T.submissions.toLocaleString()})` : `(${T.submissions.toLocaleString()})`;
+        const cur = Number($('sTo').value);
+        if (!$('sTo').value || cur >= before || cur > n) $('sTo').value = n; // "all" stays all; never past the matches
+      }, delay);
+    }
+    p.querySelectorAll('[data-st]').forEach((c) => c.addEventListener('change', () => onFilterChange(0)));
+    $('fBeh').addEventListener('change', () => onFilterChange());
+    $('fModel').addEventListener('change', () => onFilterChange());
+    $('fSearch').addEventListener('input', () => onFilterChange(700));
+    $('fClear').addEventListener('click', () => { applyFilters(null); onFilterChange(0); });
+
     function collectSettings() {
       const to = (k, total) => (total && Number($(k).value) >= total ? 'all' : $(k).value); // "all" keeps meaning all as totals grow
       return {
         chats: $('chats').checked, cFrom: $('cFrom').value, cTo: to('cTo', T.chats),
-        subs: $('subs').checked, sFrom: $('sFrom').value, sTo: to('sTo', T.submissions),
+        subs: $('subs').checked, sFrom: $('sFrom').value, sTo: to('sTo', subTotal()), subFilters: readFilters(),
         batches: $('batches').checked, bFrom: $('bFrom').value, bTo: to('bTo', T.batches), bTx: $('bTx').checked,
         after: $('after').value, before: $('before').value,
         format: p.querySelector('input[name="gsx-fmt"]:checked').value, msgCsv: $('msgCsv').checked,
@@ -527,6 +731,7 @@
       for (const k of ['cFrom', 'sFrom', 'bFrom', 'after', 'before', 'perFile', 'conc', 'delay']) if (s[k] != null) $(k).value = s[k];
       for (const k of ['cTo', 'sTo', 'bTo']) if (s[k] != null) $(k).value = s[k] === 'all' ? '' : s[k]; // empty → filled with the current total
       if (s.format && fmtRadio(s.format)) fmtRadio(s.format).checked = true;
+      if (s.subFilters) applyFilters(s.subFilters);
     }
     const rememberOn = () => settingsStore.get(REMEMBER_KEY) !== false; // on by default
     $('remember').checked = rememberOn();
@@ -556,11 +761,16 @@
       if (!$('cTo').value) $('cTo').value = t.chats;
       if (!$('sTo').value) $('sTo').value = t.submissions;
       if (!$('bTo').value) $('bTo').value = t.batches;
+      if (readFilters()) onFilterChange(0); // saved filters: count the matches
+      challengeMeta(`/arena/challenge/${slug}/`)
+        .then(fillLists)
+        .catch((e) => { fillLists({ scenarios: [], models: [] }); log(`Could not load scenario/model lists: ${e.message || e}`); })
+        .finally(() => { if (readFilters()) onFilterChange(0); });
     }
 
     p.querySelectorAll('[data-q]').forEach((c) => c.addEventListener('click', () => {
       const [which, n] = c.dataset.q.split(':');
-      const tot = which === 'c' ? T.chats : T.submissions;
+      const tot = which === 'c' ? T.chats : subTotal();
       $(`${which}From`).value = 1;
       $(`${which}To`).value = n === 'all' ? tot : Math.min(Number(n), tot || Number(n));
     }));
@@ -577,7 +787,8 @@
       const go = p.querySelector('.go'), cancel = p.querySelector('.cancel');
       const opts = {
         chats: $('chats').checked ? range('cFrom', 'cTo', T.chats) : null,
-        submissions: $('subs').checked ? range('sFrom', 'sTo', T.submissions) : null,
+        submissions: $('subs').checked ? range('sFrom', 'sTo', subTotal()) : null,
+        subFilters: $('subs').checked ? readFilters() : null,
         batches: $('batches').checked ? range('bFrom', 'bTo', T.batches) : null,
         batchTranscripts: $('bTx').checked,
         after: $('after').value || null,
@@ -613,6 +824,6 @@
     document.body.appendChild(btn);
   }
 
-  window.__gsExport = { runExport, totals, unflatten, makeZip, cancel: cancelExport };
+  window.__gsExport = { runExport, totals, countMatching, fetchRange, challengeMeta, unflatten, makeZip, cancel: cancelExport };
   mount();
 })();

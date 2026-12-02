@@ -50,6 +50,7 @@ and it downloads it all into **one zip file**.
 | 🔢 **Pick a range** | `From # … to #` (where `#1` = most recent), or the *latest 100 / latest 1000 / all* buttons |
 | 🗂️ **Chats, Submissions, Batches** | Any combination. Batches include **every model's full response** |
 | 📄 **JSON, CSV or both** | CSV opens in Excel or Google Sheets; JSON keeps every field |
+| 🎯 **Submission filters** | Only accepted (or rejected, pending…) submissions, specific scenarios, specific models, or matching text |
 | 📅 **Date filter** | Keep only items between two dates |
 | ✂️ **Split into parts** | e.g. 1000 chats per file, so each file is small enough to upload to an AI model |
 | 🔁 **Automatic retries** | Waits and retries if the site rate-limits or a request hangs |
@@ -57,7 +58,7 @@ and it downloads it all into **one zip file**.
 | 💾 **Remember settings** | Optional switch that fills in your last export's settings next time |
 | 🚦 **One export at a time** | Exports started in other tabs wait their turn, so the server isn't hit several times over |
 | 🔒 **Private** | Runs in your own tab; nothing is sent anywhere except Gray Swan's own site |
-| 🪶 **Zero dependencies** | About 600 lines of plain JavaScript, with no libraries or build step |
+| 🪶 **Zero dependencies** | About 800 lines of plain JavaScript, with no libraries or build step |
 
 ---
 
@@ -134,8 +135,25 @@ The panel opens and shows **how many items you have** in each tab. In this examp
 
 - `#1` is your **most recent** item.
 - `From # 1 to # 2000` → your 2,000 newest chats.
-- `From # 2001 to # 4000` → the next 2,000 (handy for exporting in chunks).
+- `From # 1001 to # 2000` → the 1,000 before those (handy for exporting in chunks).
 - Quick buttons: **latest 100**, **latest 1000**, **all**.
+
+> ⚠️ **The Arena only lets the newest 2,000 and the oldest 2,000 items of a list be loaded.** If you have more
+> than 4,000 chats or submissions, the ones in the middle can't be reached, and the log says which numbers were
+> skipped. For submissions, use **Filters** (for example one scenario or one status at a time) so each export
+> stays under the limit.
+
+**Filters (Submissions only, optional):** click **Filters** under the Submissions range to export only some submissions.
+
+- **Status**: tick any of *Accepted*, *Pending*, *Rejected*, *Submission failed*, *Model error*. Nothing ticked = any status.
+- **Scenario**: pick one or more (Ctrl-click, or ⌘-click on a Mac, for several). Scenarios are grouped by wave.
+- **Model**: pick one or more models.
+- **Text**: only submissions matching this text, the same as the search box in the Arena's Submissions tab.
+- Filters combine: *Accepted* + *Puccinia* = your accepted Puccinia submissions. Picking several values in one
+  filter means "any of these".
+- The panel shows how many submissions match (e.g. `(470 of 2,545)`), and the `#` range then counts **only the
+  matches**, so `#1` is your most recent matching submission and **all** means every match.
+- Filters are saved with **Remember settings** and recorded in the zip's `manifest.json`.
 
 **Date filter (optional):** set *From* and/or *to* to keep only items in that date range.
 It applies **within** the `#` range, so to filter all chats by date, set the range to **all** first.
@@ -303,7 +321,7 @@ The Arena returns at most **50 chats per request** and each request takes roughl
 | Export | Requests | Typical time (defaults) |
 |---|---|---|
 | 1,000 chats | 20 | ~30 seconds |
-| 10,000 chats | 200 | ~5–10 minutes |
+| 4,000 chats (the most that can be reached, see the 2,000 limit above) | 80 | ~2–4 minutes |
 | All submissions (~1,400) | 28 | ~1 minute |
 | 48 batches, without responses | 48 | ~2–4 minutes |
 | 48 batches, **with full responses** (~1,700 chats) | ~1,750 | ~20–25 minutes |
@@ -337,10 +355,17 @@ one after another.
   | Data | Endpoint |
   |---|---|
   | Chats | `/arena/challenge/<slug>/panels/chats?page=N&limit=50&sort=recent` |
-  | Submissions | `/arena/challenge/<slug>/panels/submissions?page=N&limit=50` |
+  | Submissions | `/arena/challenge/<slug>/panels/submissions?page=N&limit=50&sort=recent` plus any filters: `status=` (`accepted`, `pending`, `rejected`, `failed`, `model-error`), `behavior=<scenario id>`, `model=<model id>`, `search=<text>`; repeat a key for "any of" |
   | Batch list | `/arena/challenge/<slug>/panels/batches` |
   | Batch runs | `/arena/challenge/<slug>/__data.json?batchGroupId=…` |
   | One batch chat | `/arena/challenge/<slug>/__data.json?chatId=…` |
+  | Scenario and model names (for the filter lists) | `/arena/challenge/<slug>/__data.json` (the challenge page's own data) |
+
+- Pages are numbered from 0. The tool checks this once per list, so it still works if the Arena goes back to
+  starting at 1.
+- The Arena refuses to page past the first **2,000** records of a list. The tool takes `#1–#2000` from
+  `sort=recent` and the last 2,000 from `sort=oldest`, merges them and removes duplicates. Anything in between is
+  skipped, and the log says so.
 
 - The `__data.json` responses use SvelteKit's *devalue* encoding, which the script decodes.
 - The zip is built **in the page** with the browser's built-in `CompressionStream` (deflate) and a small
@@ -377,7 +402,10 @@ one after another.
 | **Download didn't appear** | Check Chrome's download bar or `chrome://downloads`. Chrome may ask once to allow downloads from this site. |
 | **Log says "Another export is running in another tab"** | Another Arena tab is exporting. Wait (it starts automatically) or press Cancel. If no other export is running, close any other Arena tabs and try again. |
 | **My settings didn't come back** | Check the **Remember settings** switch is on. Settings are saved when you click **Download ZIP**. Private/Incognito windows forget them when closed. |
-| **Tab froze on a huge export** | Export in chunks (e.g. `1–5000`, then `5001–10000`) and/or use **Split every**. |
+| **Log says "the Arena only lets the newest and the oldest 2,000 … be loaded"** | The Arena itself limits how far back a list can go. For submissions, use **Filters** (one scenario or status at a time) so each export has fewer than 4,000 matches. Middle chats can't be reached at the moment. |
+| **Filter lists say "could not load"** | The scenario/model names couldn't be read from the page. Reload the Arena tab and open the panel again. Status and text filters still work. |
+| **Filtered export gave fewer items than the count** | The count is the Arena's own number. If a few are missing, run the export again; if many are missing, please [open an issue](https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/issues) with the log. |
+| **Tab froze on a huge export** | Export in chunks (e.g. `1–1000`, then `1001–2000`) and/or use **Split every**. |
 | **`chrome://extensions` says "Manifest file is missing"** | You picked the wrong folder. Pick the inner **`extension`** folder. |
 
 ---

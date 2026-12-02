@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Submission filters**: export only submissions with a given status (Accepted, Pending, Rejected, Submission failed,
+  Model error), from chosen scenarios (grouped by wave), against chosen models, or matching a text search. Filters
+  combine, show a live match count, make the `#` range count only matches, are saved by **Remember settings**, and
+  are recorded in the zip's `manifest.json`.
+
+### Fixed
+- The Arena now numbers list pages from 0, so every chats and submissions export was missing your **newest 50 items**,
+  and only the first few batches were found. The tool now detects which numbering the Arena uses.
+- Exports past about 1,950 chats or submissions stopped with `HTTP 400` because the Arena only serves the first 2,000
+  records of a list. The tool now takes the newest 2,000 and the oldest 2,000 (via `sort=oldest`), merges them, and
+  says in the log which numbers in the middle couldn't be reached.
+- `manifest.json` in the zip now shows the real extension version.
+
 ## [1.1.0] - 2026-11-25
 
 ### Added
@@ -26,5 +42,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Automatic retry with backoff on `429`/`5xx`, and a 90 s timeout for hung requests.
 - Adjustable parallel requests and pause.
 
+[1.2.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.0.0
