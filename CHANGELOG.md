@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-03
+
+### Added
+- **Reach older chats (one scenario at a time)**: a switch under Chats for ranges past `#2000` when you have more
+  than 4,000 chats. Chats are read once per scenario (each fits under the Arena's 2,000-record limit), merged
+  newest-first, then cut to your `#` range. The log reports any chats that still can't be reached (no scenario,
+  or one scenario with more than 4,000 chats). Saved by **Remember settings**.
+
 ## [1.2.0] - 2026-12-03
 
 ### Added
@@ -42,6 +50,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Automatic retry with backoff on `429`/`5xx`, and a 90 s timeout for hung requests.
 - Adjustable parallel requests and pause.
 
+[1.3.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/releases/tag/v1.0.0

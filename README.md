@@ -58,7 +58,7 @@ and it downloads it all into **one zip file**.
 | 💾 **Remember settings** | Optional switch that fills in your last export's settings next time |
 | 🚦 **One export at a time** | Exports started in other tabs wait their turn, so the server isn't hit several times over |
 | 🔒 **Private** | Runs in your own tab; nothing is sent anywhere except Gray Swan's own site |
-| 🪶 **Zero dependencies** | About 800 lines of plain JavaScript, with no libraries or build step |
+| 🪶 **Zero dependencies** | About 900 lines of plain JavaScript, with no libraries or build step |
 
 ---
 
@@ -141,7 +141,15 @@ The panel opens and shows **how many items you have** in each tab. In this examp
 > ⚠️ **The Arena only lets the newest 2,000 and the oldest 2,000 items of a list be loaded.** If you have more
 > than 4,000 chats or submissions, the ones in the middle can't be reached, and the log says which numbers were
 > skipped. For submissions, use **Filters** (for example one scenario or one status at a time) so each export
-> stays under the limit.
+> stays under the limit. For chats, tick **Reach older chats** (below).
+
+**Reach older chats (one scenario at a time):** a switch in the Chats box. Turn it on when your range goes past
+`#2000` and you have more than 4,000 chats. The tool then counts your chats in each scenario (one quick request
+per scenario), reads each scenario separately (each fits under the limit), and merges them newest-first before
+applying your `#` range and date filter. It's slower: about 10–15 minutes for ~18,000 chats at the default
+speed. If some chats still can't be reached (chats with no scenario, or a single scenario with more than 4,000
+chats), the log says how many, and the `#` numbers then count only the chats that were reached. When your range
+stays inside the newest or oldest 2,000, the switch changes nothing.
 
 **Filters (Submissions only, optional):** click **Filters** under the Submissions range to export only some submissions.
 
@@ -321,7 +329,8 @@ The Arena returns at most **50 chats per request** and each request takes roughl
 | Export | Requests | Typical time (defaults) |
 |---|---|---|
 | 1,000 chats | 20 | ~30 seconds |
-| 4,000 chats (the most that can be reached, see the 2,000 limit above) | 80 | ~2–4 minutes |
+| 4,000 chats (the most that can be reached without *Reach older chats*) | 80 | ~2–4 minutes |
+| ~18,000 chats with *Reach older chats* | ~470 | ~10–15 minutes |
 | All submissions (~1,400) | 28 | ~1 minute |
 | 48 batches, without responses | 48 | ~2–4 minutes |
 | 48 batches, **with full responses** (~1,700 chats) | ~1,750 | ~20–25 minutes |
@@ -366,6 +375,8 @@ one after another.
 - The Arena refuses to page past the first **2,000** records of a list. The tool takes `#1–#2000` from
   `sort=recent` and the last 2,000 from `sort=oldest`, merges them and removes duplicates. Anything in between is
   skipped, and the log says so.
+- With **Reach older chats** on, the chats list is read once per scenario (`panels/chats?…&behavior=<scenario id>`),
+  using the same newest-plus-oldest method for each, then merged and sorted by `created_at`.
 
 - The `__data.json` responses use SvelteKit's *devalue* encoding, which the script decodes.
 - The zip is built **in the page** with the browser's built-in `CompressionStream` (deflate) and a small
@@ -402,7 +413,8 @@ one after another.
 | **Download didn't appear** | Check Chrome's download bar or `chrome://downloads`. Chrome may ask once to allow downloads from this site. |
 | **Log says "Another export is running in another tab"** | Another Arena tab is exporting. Wait (it starts automatically) or press Cancel. If no other export is running, close any other Arena tabs and try again. |
 | **My settings didn't come back** | Check the **Remember settings** switch is on. Settings are saved when you click **Download ZIP**. Private/Incognito windows forget them when closed. |
-| **Log says "the Arena only lets the newest and the oldest 2,000 … be loaded"** | The Arena itself limits how far back a list can go. For submissions, use **Filters** (one scenario or status at a time) so each export has fewer than 4,000 matches. Middle chats can't be reached at the moment. |
+| **Log says "the Arena only lets the newest and the oldest 2,000 … be loaded"** | The Arena itself limits how far back a list can go. For submissions, use **Filters** (one scenario or status at a time) so each export has fewer than 4,000 matches. For chats, tick **Reach older chats** under Chats. |
+| **Log says "reached N of M chats"** (with *Reach older chats*) | The rest have no scenario, or belong to one scenario with more than 4,000 chats, so the Arena won't serve them. Everything that could be reached is in the zip. |
 | **Filter lists say "could not load"** | The scenario/model names couldn't be read from the page. Reload the Arena tab and open the panel again. Status and text filters still work. |
 | **Filtered export gave fewer items than the count** | The count is the Arena's own number. If a few are missing, run the export again; if many are missing, please [open an issue](https://github.com/Swapnil-Biswas/gray-swan-bulk-downloader/issues) with the log. |
 | **Tab froze on a huge export** | Export in chunks (e.g. `1–1000`, then `1001–2000`) and/or use **Split every**. |

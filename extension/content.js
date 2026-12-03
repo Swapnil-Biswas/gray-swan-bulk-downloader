@@ -200,7 +200,8 @@
     const gapTo = Math.min(to, total - CAP);
     if (gapFrom <= gapTo) {
       log(`Note: the Arena only lets the newest and the oldest ${CAP.toLocaleString()} ${kind} be loaded, so #${gapFrom.toLocaleString()}–#${gapTo.toLocaleString()} are skipped.` +
-        (kind === 'submissions' ? ' Use the Submissions filters (e.g. one scenario at a time) to reach them.' : ''));
+        (kind === 'submissions' ? ' Use the Submissions filters (e.g. one scenario at a time) to reach them.' : '') +
+        (kind === 'chats' && !hasFilter(filters) ? ' Turn on "Reach older chats" under Chats to get them.' : ''));
     }
 
     const jobs = [];
@@ -236,6 +237,59 @@
       for (const c of items) if (submittedByChat[c._id]) c.submitted_message_ids = submittedByChat[c._id];
     }
     return items;
+  }
+
+  // Pages needed to read n matching records (the newest CAP plus, past that, up to CAP more from the oldest end).
+  const pagesFor = (n) => Math.ceil(Math.min(n, CAP) / PAGE) + (n > CAP ? Math.ceil(Math.min(n - CAP, CAP) / PAGE) : 0);
+
+  // Chats #from..#to when the range reaches past the 2000-record limit: the chats list is read one scenario
+  // at a time (each scenario on its own fits under the limit), then merged newest-first and cut to the range.
+  async function fetchChatsByScenario(base, from, to, opts, progress, log) {
+    const total = await countMatching(base, 'chats');
+    to = Math.min(to, total);
+    if (from > to) return [];
+    if (!(Math.max(from, CAP + 1) <= Math.min(to, total - CAP))) { // nothing in the unreachable middle: the normal way is enough
+      return fetchRange(base, 'chats', from, to, opts, (d, t) => progress(d, t, 'chat pages'), log);
+    }
+
+    const { scenarios } = await challengeMeta(base).catch(() => ({ scenarios: [] }));
+    if (!scenarios.length) {
+      log('Could not load the scenario list, so older chats can\'t be reached this way.');
+      return fetchRange(base, 'chats', from, to, opts, (d, t) => progress(d, t, 'chat pages'), log);
+    }
+    for (const s of scenarios) filterNames.behaviors[s.id] = s.name;
+
+    log(`Reaching older chats: counting chats in ${scenarios.length} scenarios…`);
+    let counted = 0;
+    const counts = await pool(scenarios, opts.concurrency, async (s) => {
+      const n = await countMatching(base, 'chats', { behaviors: [s.id] });
+      progress(++counted, scenarios.length, 'scenario counts');
+      if (opts.delay) await sleep(opts.delay);
+      return n;
+    });
+    const todo = scenarios.map((s, i) => ({ ...s, n: counts[i] })).filter((s) => s.n > 0);
+    const inScenarios = todo.reduce((a, s) => a + s.n, 0);
+    const totalPages = todo.reduce((a, s) => a + pagesFor(s.n), 0);
+    log(`${todo.length} scenarios have chats (${inScenarios.toLocaleString()} of ${total.toLocaleString()}). Fetching ${totalPages.toLocaleString()} pages…`);
+
+    let pagesDone = 0;
+    const all = [];
+    const seen = new Set();
+    for (const s of todo) { // one scenario at a time; its pages still load in parallel inside fetchRange
+      const items = await fetchRange(base, 'chats', 1, s.n, opts,
+        () => progress(++pagesDone, totalPages, 'chat pages (by scenario)'),
+        (m) => log(`[${s.name}] ${m}`),
+        { behaviors: [s.id] });
+      for (const c of items) if (!seen.has(c._id)) { seen.add(c._id); all.push(c); }
+    }
+    all.sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+
+    const missing = total - all.length;
+    if (missing > 0) {
+      log(`Note: reached ${all.length.toLocaleString()} of ${total.toLocaleString()} chats. ${missing.toLocaleString()} couldn't be reached ` +
+        '(chats without a scenario, or a scenario with more than 4,000 chats). # numbers below count only the chats that were reached.');
+    }
+    return all.slice(from - 1, to);
   }
 
   async function fetchBatchList(base) {
@@ -469,7 +523,9 @@
 
     if (opts.chats) {
       ui.log(`Fetching chats #${opts.chats.from}–#${opts.chats.to}…`);
-      let chats = await fetchRange(base, 'chats', opts.chats.from, opts.chats.to, opts, (d, t) => ui.progress(d, t, 'chat pages'), ui.log);
+      let chats = opts.chatsByScenario
+        ? await fetchChatsByScenario(base, opts.chats.from, opts.chats.to, opts, ui.progress, ui.log)
+        : await fetchRange(base, 'chats', opts.chats.from, opts.chats.to, opts, (d, t) => ui.progress(d, t, 'chat pages'), ui.log);
       chats = chats.filter((c) => inDateRange(c.created_at, opts.after, opts.before));
       manifest.counts.chats = chats.length;
       ui.log(`Got ${chats.length} chats.`);
@@ -573,6 +629,8 @@
         <div class="row">From # <input type="number" min="1" data-k="cFrom" value="1"> to # <input type="number" min="1" data-k="cTo"></div>
         <div class="row"><span class="muted">#1 = most recent.</span>
           <span class="chip" data-q="c:100">latest 100</span><span class="chip" data-q="c:1000">latest 1000</span><span class="chip" data-q="c:all">all</span></div>
+        <div class="row"><label title="The Arena only serves the newest and oldest 2,000 chats of a list. This reads each scenario separately to reach the ones in between."><input type="checkbox" data-k="cDeep"> Reach older chats (one scenario at a time)</label></div>
+        <div class="row muted" data-k="cDeepNote">Only needed when the range goes past #2,000 and you have more than 4,000 chats. Slower: one extra request per scenario.</div>
       </fieldset>
 
       <fieldset><legend><label><input type="checkbox" data-k="subs"> Submissions <span class="muted" data-k="ts"></span></label></legend>
@@ -718,7 +776,7 @@
     function collectSettings() {
       const to = (k, total) => (total && Number($(k).value) >= total ? 'all' : $(k).value); // "all" keeps meaning all as totals grow
       return {
-        chats: $('chats').checked, cFrom: $('cFrom').value, cTo: to('cTo', T.chats),
+        chats: $('chats').checked, cFrom: $('cFrom').value, cTo: to('cTo', T.chats), cDeep: $('cDeep').checked,
         subs: $('subs').checked, sFrom: $('sFrom').value, sTo: to('sTo', subTotal()), subFilters: readFilters(),
         batches: $('batches').checked, bFrom: $('bFrom').value, bTo: to('bTo', T.batches), bTx: $('bTx').checked,
         after: $('after').value, before: $('before').value,
@@ -727,7 +785,7 @@
       };
     }
     function applySettings(s) {
-      for (const k of ['chats', 'subs', 'batches', 'bTx', 'msgCsv']) if (typeof s[k] === 'boolean') $(k).checked = s[k];
+      for (const k of ['chats', 'cDeep', 'subs', 'batches', 'bTx', 'msgCsv']) if (typeof s[k] === 'boolean') $(k).checked = s[k];
       for (const k of ['cFrom', 'sFrom', 'bFrom', 'after', 'before', 'perFile', 'conc', 'delay']) if (s[k] != null) $(k).value = s[k];
       for (const k of ['cTo', 'sTo', 'bTo']) if (s[k] != null) $(k).value = s[k] === 'all' ? '' : s[k]; // empty → filled with the current total
       if (s.format && fmtRadio(s.format)) fmtRadio(s.format).checked = true;
@@ -787,6 +845,7 @@
       const go = p.querySelector('.go'), cancel = p.querySelector('.cancel');
       const opts = {
         chats: $('chats').checked ? range('cFrom', 'cTo', T.chats) : null,
+        chatsByScenario: $('chats').checked && $('cDeep').checked,
         submissions: $('subs').checked ? range('sFrom', 'sTo', subTotal()) : null,
         subFilters: $('subs').checked ? readFilters() : null,
         batches: $('batches').checked ? range('bFrom', 'bTo', T.batches) : null,
@@ -824,6 +883,6 @@
     document.body.appendChild(btn);
   }
 
-  window.__gsExport = { runExport, totals, countMatching, fetchRange, challengeMeta, unflatten, makeZip, cancel: cancelExport };
+  window.__gsExport = { runExport, totals, countMatching, fetchRange, fetchChatsByScenario, challengeMeta, unflatten, makeZip, cancel: cancelExport };
   mount();
 })();
